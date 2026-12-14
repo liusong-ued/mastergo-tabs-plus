@@ -1,0 +1,172 @@
+#!/bin/bash
+# MasterGo Tabs+ 启动器
+# 职责划分（重要）：
+#   · 启动/重启 MasterGo 全部由这个 bash 脚本做 —— 因为它不属于 MasterGo 这个 app bundle。
+#     若由 agent.js（借 MasterGo 的二进制当 node 跑）去启动 MasterGo，
+#     LaunchServices 会认为「这个 app 已经在跑」，结果什么都不发生。
+#   · agent.js 只负责注入，不碰任何进程。
+set -u
+
+RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+LOG="$HOME/Library/Logs/MasterGoTabsPlus.log"
+umask 077
+LOG2="$HOME/Library/Logs/MasterGoTabsPlus-agent.log"
+PORT=""
+mkdir -p "$HOME/Library/Logs" 2>/dev/null
+
+log() {
+  echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null
+  echo "$(date '+%F %T') $*" >> "$LOG2" 2>/dev/null
+}
+
+# 第一行就落日志：这个文件不存在，说明启动器根本没被执行（多半被系统隔离拦住了）
+log "--- launcher 开始执行（v3.2.1）---"
+
+say() {
+  /usr/bin/osascript -e "display notification \"$1\" with title \"MasterGo Tabs+\"" >/dev/null 2>&1
+}
+
+# ---------- 1. 找 MasterGo ----------
+MG_APP=$(/usr/bin/osascript -e 'POSIX path of (path to application "MasterGo")' 2>/dev/null | sed 's:/*$::')
+if [ -z "$MG_APP" ] || [ ! -d "$MG_APP" ]; then
+  MG_APP=$(/usr/bin/mdfind "kMDItemFSName == 'MasterGo.app'c" 2>/dev/null | head -1 | sed 's:/*$::')
+fi
+if [ -z "$MG_APP" ] || [ ! -d "$MG_APP" ]; then
+  for c in /Applications/MasterGo.app "$HOME/Applications/MasterGo.app"; do
+    [ -d "$c" ] && MG_APP="$c" && break
+  done
+fi
+MG_BIN="${MG_APP:+$MG_APP/Contents/MacOS/MasterGo}"
+log "MasterGo：${MG_APP:-未找到}"
+
+# ---------- 2. 解释器：借 MasterGo 自带的 Electron 当 node ----------
+NODE=""
+if [ -n "${MG_BIN:-}" ] && [ -x "$MG_BIN" ]; then
+  NODE="$MG_BIN"
+  AS_NODE=1   # 只在调用 agent.js 时临时加 ELECTRON_RUN_AS_NODE，绝不泄漏给 MasterGo 本身
+fi
+if [ -z "$NODE" ]; then
+  for c in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node "$HOME/.local/bin/node"; do
+    [ -x "$c" ] && NODE="$c" && break
+  done
+fi
+if [ -z "$NODE" ]; then
+  say "没找到 MasterGo，请先安装并打开一次 MasterGo"
+  log "找不到 MasterGo 或可用解释器，退出"
+  exit 1
+fi
+
+# ---------- 3. 端口 / 进程 ----------
+# 端口可用性：能拿到 CDP 的 json/version 才算我们的
+port_ok() {
+  /usr/bin/curl --noproxy 127.0.0.1 -s --max-time 1 "http://127.0.0.1:$1/json/version" 2>/dev/null | grep -q webSocketDebuggerUrl
+}
+
+# 端口有没有被别的程序占着
+port_busy() {
+  /usr/sbin/lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+}
+
+# 选一个端口：优先 9222，被占了就往后试
+pick_port() {
+  for p in 9222 9333 9444 9555 9666; do
+    if port_ok "$p" && owns_port "$p"; then echo "$p"; return 0; fi          # 已经是我们的增强实例
+    if ! port_busy "$p"; then echo "$p"; return 0; fi      # 空着就用它
+  done
+  return 1
+}
+
+owns_port() {
+  local pid
+  pid=$(mg_main_pid)
+  [ -n "$pid" ] && /usr/sbin/lsof -nP -a -p "$pid" -iTCP:"$1" -sTCP:LISTEN -Fn 2>/dev/null | grep -qx "n127[.]0[.]0[.]1:$1"
+}
+
+port_up() { owns_port "$PORT" && [ -n "${PORT:-}" ] && port_ok "$PORT"; }
+
+# 主进程在不在（排除我们自己的守护进程）
+mg_main_pid() {
+  /bin/ps -Ao pid=,command= | grep "MasterGo\.app/Contents/MacOS/MasterGo" | grep -v "agent.js" | grep -v grep | awk '{print $1}' | head -1
+}
+
+launch_boosted() {
+  log "启动 MasterGo（端口 ${PORT}）"
+  # 关键：绝不能让 MasterGo 继承 ELECTRON_RUN_AS_NODE，否则它把自己当 node，直接 "bad option" 退出
+  unset ELECTRON_RUN_AS_NODE
+  /usr/bin/env -u ELECTRON_RUN_AS_NODE /usr/bin/open -a "$MG_APP" --args "--remote-debugging-port=${PORT}" "--remote-debugging-address=127.0.0.1" "--remote-allow-origins=app://." 2>>"$LOG2"
+  for _ in $(seq 1 25); do
+    sleep 1
+    if port_up; then log "端口已就绪（open 方式）"; return 0; fi
+  done
+  log "open 方式没起来，改用直接执行二进制"
+  if [ -n "${MG_BIN:-}" ] && [ -x "$MG_BIN" ]; then
+    /usr/bin/nohup /usr/bin/env -u ELECTRON_RUN_AS_NODE "$MG_BIN" "--remote-debugging-port=${PORT}" "--remote-debugging-address=127.0.0.1" "--remote-allow-origins=app://." >>"$HOME/Library/Logs/MasterGoTabsPlus-client.log" 2>&1 &
+    sleep 2; /usr/bin/osascript -e 'tell application "MasterGo" to activate' >/dev/null 2>&1
+    for _ in $(seq 1 25); do
+      sleep 1
+      if port_up; then log "端口已就绪（直接执行方式）"; return 0; fi
+    done
+  fi
+  dump_failure
+  return 1
+}
+
+# 失败时把能证明原因的现场信息一次性写进日志
+dump_failure() {
+  log "=== 失败现场 ==="
+  log "本地调试接口未就绪，请检查 MasterGo 版本及端口占用。"
+}
+
+PORT=$(pick_port) || { say "没有可用的本地端口"; exit 1; }
+if port_ok "$PORT"; then
+  log "使用端口：${PORT}（已经是增强实例）"
+elif port_busy "$PORT"; then
+  log "使用端口：${PORT}（端口被别的程序占着，可能冲突）"
+else
+  log "使用端口：${PORT}（空闲）"
+fi
+
+if ! port_up; then
+  PID=$(mg_main_pid)
+  if [ -n "$PID" ]; then
+    log "MasterGo 在跑但没有端口（pid=$PID），询问是否重启"
+    if /usr/bin/osascript -e 'display dialog "要让页签增强生效，需要把 MasterGo 重启一次（它得带着一个本地调试入口启动）。\n\n· 画布里有没保存的改动，请先点「取消」，保存后再来\n· 请确认所有文件已同步后再重启" buttons {"取消", "重启 MasterGo"} default button "取消" with icon caution with title "MasterGo Tabs+"' >/dev/null 2>&1; then
+      log "用户同意，请 MasterGo 正常退出"
+      /usr/bin/osascript -e 'tell application "MasterGo" to quit' >/dev/null 2>&1
+      for _ in $(seq 1 40); do
+        sleep 0.5
+        [ -z "$(mg_main_pid)" ] && break
+      done
+      if [ -n "$(mg_main_pid)" ]; then
+        log "MasterGo 没有退出（可能在等保存确认）"
+        say "MasterGo 没退出，处理好保存后再点我一次"
+        exit 0
+      fi
+      log "已退出"
+    else
+      log "用户取消重启，退出"
+      exit 0
+    fi
+  fi
+  if ! launch_boosted; then
+    /usr/bin/osascript -e 'display dialog "未能连接 MasterGo，本次未启用页签增强。\n\n请查看本地日志 ~/Library/Logs/MasterGoTabsPlus.log。" buttons {"知道了"} default button 1 with icon caution with title "MasterGo Tabs+"' >/dev/null 2>&1
+    exit 1
+  fi
+fi
+
+# ---------- 4. 注入 + 守护 ----------
+STATE="$HOME/Library/Application Support/MasterGo Tabs+"
+mkdir -p "$STATE" || exit 1
+rm -f "$STATE/disabled"
+export MGP_PORT="$PORT"
+# 只有 agent.js 需要 ELECTRON_RUN_AS_NODE；MasterGo 本身绝不能带上它
+if [ -n "${AS_NODE:-}" ]; then
+  ELECTRON_RUN_AS_NODE=1 "$NODE" "$RES/agent.js" --inject --port "$PORT" >> "$LOG2" 2>&1
+  ELECTRON_RUN_AS_NODE=1 /usr/bin/nohup "$NODE" "$RES/agent.js" --watch --port "$PORT" >> "$LOG2" 2>&1 &
+else
+  "$NODE" "$RES/agent.js" --inject --port "$PORT" >> "$LOG2" 2>&1
+  /usr/bin/nohup "$NODE" "$RES/agent.js" --watch --port "$PORT" >> "$LOG2" 2>&1 &
+fi
+disown 2>/dev/null || true
+
+exit 0
